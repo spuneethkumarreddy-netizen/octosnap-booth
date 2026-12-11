@@ -10,6 +10,8 @@ import 'package:flutter/material.dart';
 import '../compositor.dart';
 import '../models.dart';
 import '../storage.dart';
+import '../template_archive.dart';
+import '../ui_common.dart';
 
 /// LumaBooth-style photo layout editor: paper size, full-sheet template,
 /// photo boxes (drag / resize / W,H,X,Y / rotate / photo number), text, logos.
@@ -25,6 +27,7 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
   bool showTemplate = true;
   bool panMode = false; // hand tool: pinch/drag the sheet instead of the boxes
   bool showDetails = false;
+  bool inches = true; // false = pixels at 300 DPI
   final _view = TransformationController();
   final List<String> _undo = [];
   final List<String> _redo = [];
@@ -47,6 +50,9 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
       layout.paper = l.paper;
       layout.background = l.background;
       layout.templatePath = l.templatePath;
+      layout.backgroundImage = l.backgroundImage;
+      layout.bleedMm = l.bleedMm;
+      layout.cropMarks = l.cropMarks;
       layout.elements
         ..clear()
         ..addAll(l.elements);
@@ -82,13 +88,16 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
   // ---------- actions ----------
   void _add(ElementType t) {
     final nextNum = layout.shotCount + (layout.elements.any((e) => e.type == ElementType.photo) ? 1 : 0);
+    final qr = t == ElementType.qr;
     final e = LayoutElement(
       type: t,
       x: 0.25,
       y: 0.25,
-      w: t == ElementType.text ? math.min(3, layout.paper.w - 0.5) : 2,
-      h: t == ElementType.text ? 0.6 : 2,
+      w: t == ElementType.text ? math.min(3, layout.paper.w - 0.5) : (qr ? 1.2 : 2),
+      h: t == ElementType.text ? 0.6 : (qr ? 1.2 : 2),
       photoNumber: t == ElementType.photo ? nextNum : 1,
+      text: qr ? '' : 'Text',
+      color: qr ? 0xFF000000 : 0xFF1F1F24,
     );
     _push();
     setState(() {
@@ -172,6 +181,8 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
     _push();
     setState(() {
       layout.paper = p.paper;
+      layout.bleedMm = p.bleedMm;
+      layout.cropMarks = p.cropMarks;
       layout.elements
         ..clear()
         ..addAll(p.elements);
@@ -241,6 +252,8 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
             boxShadow: const [BoxShadow(blurRadius: 16, color: Colors.black54)],
           ),
           child: Stack(clipBehavior: Clip.hardEdge, children: [
+            if (layout.backgroundImage != null && File(layout.backgroundImage!).existsSync())
+              Positioned.fill(child: IgnorePointer(child: Image.file(File(layout.backgroundImage!), fit: BoxFit.cover))),
             for (final e in layout.elements) _elementWidget(e, scale),
             if (showTemplate && layout.templatePath != null && File(layout.templatePath!).existsSync())
               Positioned.fill(
@@ -274,13 +287,20 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
         );
         break;
       case ElementType.text:
-        child = FittedBox(
-          fit: BoxFit.scaleDown,
+        child = Center(
           child: Text(
             SheetCompositor.fillText(e.text, widget.event),
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: e.fontSize / 72 * scale, color: Color(e.color), fontWeight: FontWeight.w600),
+            textAlign: SheetCompositor.alignOf(e.align),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+            style: SheetCompositor.textStyle(e, scale),
           ),
+        );
+        break;
+      case ElementType.qr:
+        child = CustomPaint(
+          painter: _QrPreview(e.text.isEmpty ? 'https://octosnap.net/p/preview' : e.text, Color(e.color)),
+          child: const SizedBox.expand(),
         );
         break;
       case ElementType.image:
@@ -374,41 +394,90 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
   }
 
   // ---------- properties ----------
-  Widget _num(String label, double value, ValueChanged<double> onChanged, {String suffix = 'in'}) {
+  static const _dpi = 300.0;
+
+  /// Number field. [length] values are stored in inches and shown in inches or px (300 DPI).
+  Widget _num(String label, double value, ValueChanged<double> onChanged, {bool length = true, String suffix = '°'}) {
+    final px = length && !inches;
+    final shown = px ? value * _dpi : value;
+    final text = px ? shown.round().toString() : shown.toStringAsFixed(length ? 2 : 1);
     return SizedBox(
-      width: 92,
+      width: 96,
       child: TextFormField(
-        key: ValueKey('$label-${identityHashCode(selected)}-${value.toStringAsFixed(2)}'),
-        initialValue: value.toStringAsFixed(2),
-        decoration: InputDecoration(labelText: label, suffixText: suffix, isDense: true),
+        key: ValueKey('$label-${identityHashCode(selected)}-$text-$inches'),
+        initialValue: text,
+        decoration: InputDecoration(labelText: label, suffixText: length ? (px ? 'px' : 'in') : suffix, isDense: true),
         keyboardType: const TextInputType.numberWithOptions(decimal: true, signed: true),
         onFieldSubmitted: (v) {
           final d = double.tryParse(v);
           if (d != null) {
             _push();
-            setState(() => onChanged(d));
+            setState(() => onChanged(px ? (d / _dpi * 1000).roundToDouble() / 1000 : d));
           }
         },
       ),
     );
   }
 
+  /// Boxes to even-space: the selected photo box's row (or column), else all photo boxes.
+  List<LayoutElement> _evenGroup() {
+    final all = layout.photoBoxes;
+    final e = selected;
+    if (e == null || e.type != ElementType.photo) return all;
+    final cy = e.y + e.h / 2, cx = e.x + e.w / 2;
+    final row = all.where((b) => ((b.y + b.h / 2) - cy).abs() < 0.1).toList();
+    if (row.length >= 2) return row;
+    final col = all.where((b) => ((b.x + b.w / 2) - cx).abs() < 0.1).toList();
+    return col.length >= 2 ? col : [e];
+  }
+
+  void _layer(LayoutElement e, int delta) => _act(() {
+        final i = layout.elements.indexOf(e);
+        final j = (i + delta).clamp(0, layout.elements.length - 1);
+        if (i == j) return;
+        layout.elements
+          ..removeAt(i)
+          ..insert(j, e);
+      });
+
   Widget _quickBar() {
     final e = selected;
     if (e == null || !layout.elements.contains(e)) {
-      return const Padding(
-        padding: EdgeInsets.all(10),
-        child: Text('Box ni tap chesi select cheyyandi. Pinch = zoom, ✋ = move sheet.',
-            style: TextStyle(color: Colors.white60, fontSize: 12)),
+      return SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(spacing: 8, children: [
+          const Text('Tap a box to select. Pinch = zoom, ✋ = move sheet.', style: TextStyle(color: Colors.white60, fontSize: 12)),
+          if (layout.photoBoxes.isNotEmpty) ...[
+            ActionChip(
+                avatar: const Icon(Icons.filter_center_focus, size: 18),
+                label: const Text('Centre photos'),
+                onPressed: () => _act(layout.centrePhotoGroup)),
+            ActionChip(
+                avatar: const Icon(Icons.space_bar, size: 18),
+                label: const Text('Even space'),
+                onPressed: () => _act(() => layout.evenSpace(_evenGroup()))),
+          ],
+        ]),
       );
     }
     const step = 0.05;
     Widget b(IconData i, VoidCallback f, [String? tip]) =>
         IconButton(visualDensity: VisualDensity.compact, tooltip: tip, onPressed: f, icon: Icon(i));
+    Widget t(String label, IconData i, VoidCallback f) => Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 2),
+          child: ActionChip(visualDensity: VisualDensity.compact, avatar: Icon(i, size: 16), label: Text(label), onPressed: f),
+        );
+    final p = layout.paper;
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsets.symmetric(horizontal: 4),
       child: Row(children: [
+        t('Centre', Icons.filter_center_focus, () => _act(() => e.centreOn(p))),
+        t('Fit page', Icons.fit_screen, () => _act(() => e.fitTo(p))),
+        t('Fill', Icons.crop_free, () => _act(() => e.fillPage(p))),
+        if (e.type == ElementType.photo && layout.photoBoxes.length > 1)
+          t('Even space', Icons.space_bar, () => _act(() => layout.evenSpace(_evenGroup()))),
         b(Icons.arrow_back, () => _nudge(-step, 0), 'Left'),
         b(Icons.arrow_upward, () => _nudge(0, -step), 'Up'),
         b(Icons.arrow_downward, () => _nudge(0, step), 'Down'),
@@ -421,6 +490,8 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
               e.w = math.max(0.2, _snap(e.w / 1.05));
               e.h = math.max(0.2, _snap(e.h / 1.05));
             }), 'Smaller'),
+        b(Icons.flip_to_front, () => _layer(e, 1), 'Bring forward'),
+        b(Icons.flip_to_back, () => _layer(e, -1), 'Send backward'),
         b(Icons.copy, () => _act(() {
               final c = e.copy()
                 ..x = e.x + 0.2
@@ -441,6 +512,33 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
     );
   }
 
+  /// Hex colour field + swatches.
+  Widget _colour(String label, int value, ValueChanged<int> set) {
+    const swatches = [0xFF1F1F24, 0xFFFFFFFF, 0xFFF47B20, 0xFF000000, 0xFFE63946, 0xFF0F4C81, 0xFFD4A017, 0xFF1B7A5A];
+    return Wrap(spacing: 6, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      SizedBox(
+        width: 110,
+        child: TextFormField(
+          key: ValueKey('$label-${identityHashCode(selected)}-$value'),
+          initialValue: toHex(value),
+          decoration: InputDecoration(labelText: label, isDense: true),
+          onFieldSubmitted: (v) {
+            final c = parseHex(v);
+            if (c != null) _act(() => set(c));
+          },
+        ),
+      ),
+      for (final c in swatches)
+        GestureDetector(
+          onTap: () => _act(() => set(c)),
+          child: CircleAvatar(
+              radius: 13,
+              backgroundColor: (value & 0xFFFFFF) == (c & 0xFFFFFF) ? brandOrange : Colors.white24,
+              child: CircleAvatar(radius: 10, backgroundColor: Color(c))),
+        ),
+    ]);
+  }
+
   Widget _props() {
     final e = selected;
     if (e == null || !layout.elements.contains(e)) {
@@ -450,33 +548,44 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
             style: TextStyle(color: Colors.white60)),
       );
     }
+    final maxShot = math.max(layout.shotCount + 1, e.photoNumber);
+    final fonts = {...FontChoices.all, e.fontFamily}.toList();
     return Padding(
       padding: const EdgeInsets.all(12),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(switch (e.type) { ElementType.photo => 'Photo box', ElementType.text => 'Text', ElementType.image => 'Logo / image' },
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 8, children: [
+        Text(
+            switch (e.type) {
+              ElementType.photo => 'Photo box',
+              ElementType.text => 'Text',
+              ElementType.image => 'Logo / image',
+              ElementType.qr => 'QR code',
+            },
             style: const TextStyle(fontWeight: FontWeight.w700, color: brandOrange)),
-        const SizedBox(height: 8),
         Wrap(spacing: 8, runSpacing: 8, children: [
           _num('W', e.w, (v) => e.w = math.max(0.1, v)),
           _num('H', e.h, (v) => e.h = math.max(0.1, v)),
           _num('X', e.x, (v) => e.x = v),
           _num('Y', e.y, (v) => e.y = v),
-          _num('Rotate', e.rotation, (v) => e.rotation = v, suffix: '°'),
+          _num('Rotate', e.rotation, (v) => e.rotation = v, length: false),
         ]),
         if (e.type == ElementType.photo)
           Row(children: [
-            const Text('Photo #'),
-            IconButton(
-                onPressed: e.photoNumber > 1 ? () { _push(); setState(() => e.photoNumber--); } : null,
-                icon: const Icon(Icons.remove_circle_outline)),
-            Text('${e.photoNumber}', style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700)),
-            IconButton(onPressed: () { _push(); setState(() => e.photoNumber++); }, icon: const Icon(Icons.add_circle_outline)),
+            const Text('Photo # '),
+            DropdownButton<int>(
+              value: e.photoNumber,
+              items: [for (var n = 1; n <= maxShot; n++) DropdownMenuItem(value: n, child: Text('Photo $n'))],
+              onChanged: (v) {
+                if (v != null) _act(() => e.photoNumber = v);
+              },
+            ),
+            const SizedBox(width: 8),
+            Text('${layout.shotCount} shot(s) per session', style: const TextStyle(color: Colors.white60, fontSize: 12)),
           ]),
         if (e.type == ElementType.text) ...[
           TextFormField(
             key: ValueKey('txt-${identityHashCode(e)}'),
             initialValue: e.text,
-            decoration: const InputDecoration(labelText: 'Text ({event}, {date} allowed)'),
+            decoration: const InputDecoration(labelText: 'Text ({event}, {date}, {venue} allowed)'),
             onChanged: (v) {
               if (_textEdited != e) {
                 _push();
@@ -485,52 +594,82 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
               setState(() => e.text = v);
             },
           ),
+          Wrap(spacing: 12, crossAxisAlignment: WrapCrossAlignment.center, children: [
+            DropdownButton<String>(
+              value: e.fontFamily,
+              items: [for (final f in fonts) DropdownMenuItem(value: f, child: Text(f, style: TextStyle(fontFamily: f)))],
+              onChanged: (v) {
+                if (v != null) _act(() => e.fontFamily = v);
+              },
+            ),
+            TextButton.icon(onPressed: _importFont, icon: const Icon(Icons.font_download, size: 18), label: const Text('Add font')),
+            FilterChip(label: const Text('Bold'), selected: e.bold, onSelected: (v) => _act(() => e.bold = v)),
+            SegmentedButton<String>(
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: 'left', icon: Icon(Icons.format_align_left)),
+                ButtonSegment(value: 'center', icon: Icon(Icons.format_align_center)),
+                ButtonSegment(value: 'right', icon: Icon(Icons.format_align_right)),
+              ],
+              selected: {e.align},
+              onSelectionChanged: (v) => _act(() => e.align = v.first),
+            ),
+          ]),
           Row(children: [
             const Text('Size'),
             Expanded(
-              child: Slider(min: 6, max: 96, value: e.fontSize.clamp(6, 96), onChangeStart: (_) => _push(), onChanged: (v) => setState(() => e.fontSize = v)),
+              child: Slider(
+                  min: 6,
+                  max: 120,
+                  value: e.fontSize.clamp(6, 120),
+                  onChangeStart: (_) => _push(),
+                  onChanged: (v) => setState(() => e.fontSize = v.roundToDouble())),
             ),
             Text('${e.fontSize.round()}pt'),
           ]),
-          Wrap(spacing: 6, children: [
-            for (final c in [0xFF1F1F24, 0xFFFFFFFF, 0xFFF47B20, 0xFF000000, 0xFFE63946, 0xFF0F4C81])
-              GestureDetector(
-                onTap: () { _push(); setState(() => e.color = c); },
-                child: CircleAvatar(
-                    radius: 14,
-                    backgroundColor: e.color == c ? brandOrange : Colors.white24,
-                    child: CircleAvatar(radius: 11, backgroundColor: Color(c))),
-              ),
-          ]),
-        ],
-        const SizedBox(height: 8),
-        Wrap(spacing: 8, children: [
-          OutlinedButton.icon(
-            onPressed: () => _act(() {
-              final c = e.copy()
-                ..x = e.x + 0.2
-                ..y = e.y + 0.2;
-              layout.elements.add(c);
-              selected = c;
-            }),
-            icon: const Icon(Icons.copy),
-            label: const Text('Duplicate'),
+          _colour('Colour', e.color, (c) => e.color = c),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Shadow'),
+            value: e.shadow,
+            onChanged: (v) => _act(() => e.shadow = v),
           ),
+          if (e.shadow) _colour('Shadow', e.shadowColor, (c) => e.shadowColor = (c & 0xFFFFFF) | 0x99000000),
+        ],
+        if (e.type == ElementType.qr) ...[
+          TextFormField(
+            key: ValueKey('qr-${identityHashCode(e)}'),
+            initialValue: e.text,
+            decoration: const InputDecoration(
+                labelText: 'QR content', helperText: "Empty = each guest's own photo link. Or type a fixed URL / text."),
+            onChanged: (v) {
+              if (_textEdited != e) {
+                _push();
+                _textEdited = e;
+              }
+              setState(() => e.text = v.trim());
+            },
+          ),
+          _colour('QR colour', e.color, (c) => e.color = c),
+        ],
+        Wrap(spacing: 8, runSpacing: 8, children: [
+          OutlinedButton.icon(onPressed: () => _layer(e, 1), icon: const Icon(Icons.flip_to_front), label: const Text('Forward')),
+          OutlinedButton.icon(onPressed: () => _layer(e, -1), icon: const Icon(Icons.flip_to_back), label: const Text('Backward')),
           OutlinedButton.icon(
             onPressed: () => _act(() {
               layout.elements.remove(e);
               layout.elements.add(e);
             }),
-            icon: const Icon(Icons.flip_to_front),
-            label: const Text('Front'),
+            icon: const Icon(Icons.vertical_align_top),
+            label: const Text('To front'),
           ),
           OutlinedButton.icon(
             onPressed: () => _act(() {
               layout.elements.remove(e);
               layout.elements.insert(0, e);
             }),
-            icon: const Icon(Icons.flip_to_back),
-            label: const Text('Back'),
+            icon: const Icon(Icons.vertical_align_bottom),
+            label: const Text('To back'),
           ),
           FilledButton.icon(
             style: FilledButton.styleFrom(backgroundColor: Colors.red.shade700),
@@ -549,6 +688,108 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
   void _act(VoidCallback f) {
     _push();
     setState(f);
+  }
+
+  Future<void> _importFont() async {
+    final r = await FilePicker.pickFiles(type: FileType.any);
+    final path = r.isEmpty ? null : r.first.path;
+    if (path == null) return;
+    if (!RegExp(r'\.(ttf|otf)$', caseSensitive: false).hasMatch(path)) {
+      _snack('Choose a .ttf or .otf font file');
+      return;
+    }
+    try {
+      final fam = await EventStore.instance.importFont(path);
+      final e = selected;
+      if (e != null && e.type == ElementType.text) _act(() => e.fontFamily = fam);
+    } catch (err) {
+      _snack('Font not loaded: $err');
+    }
+  }
+
+  void _snack(String m) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+  }
+
+  Future<void> _background() async {
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const Text('Sheet background', style: TextStyle(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 12),
+            StatefulBuilder(builder: (c2, setS) => _colour('Colour', layout.background, (v) {
+                  layout.background = v;
+                  setS(() {});
+                })),
+            const SizedBox(height: 12),
+            ListTile(
+                leading: const Icon(Icons.image),
+                title: const Text('Background image'),
+                subtitle: const Text('Drawn under the photos (cover)'),
+                onTap: () => Navigator.pop(c, 'pick')),
+            if (layout.backgroundImage != null)
+              ListTile(leading: const Icon(Icons.hide_image), title: const Text('Remove background image'), onTap: () => Navigator.pop(c, 'remove')),
+          ]),
+        ),
+      ),
+    );
+    if (choice == 'pick') {
+      final r = await FilePicker.pickFiles(type: FileType.image);
+      final path = r.isEmpty ? null : r.first.path;
+      if (path == null) return;
+      final saved = await EventStore.instance.importAsset(path);
+      _act(() => layout.backgroundImage = saved);
+    } else if (choice == 'remove') {
+      _act(() => layout.backgroundImage = null);
+    } else {
+      setState(() {});
+    }
+  }
+
+  Future<void> _exportTemplate() async {
+    try {
+      final bytes = await TemplateArchive.export(layout);
+      final name = TemplateArchive.fileName(layout);
+      final dir = Directory('${EventStore.instance.root.path}${Platform.pathSeparator}exports');
+      await dir.create(recursive: true);
+      final local = File('${dir.path}${Platform.pathSeparator}$name');
+      await local.writeAsBytes(bytes);
+      Uri? saved;
+      try {
+        saved = await FilePicker.saveFile(fileName: name, bytes: bytes, dialogTitle: 'Export template');
+      } catch (_) {}
+      _snack(saved != null ? 'Template exported: $name' : 'Template saved in app folder: ${local.path}');
+    } catch (err) {
+      _snack('Export failed: $err');
+    }
+  }
+
+  Future<void> _importOctoTemplate() async {
+    final r = await FilePicker.pickFiles(type: FileType.any);
+    final path = r.isEmpty ? null : r.first.path;
+    if (path == null) return;
+    try {
+      final l = await TemplateArchive.import(await File(path).readAsBytes());
+      _push();
+      setState(() {
+        layout.paper = l.paper;
+        layout.background = l.background;
+        layout.backgroundImage = l.backgroundImage;
+        layout.templatePath = l.templatePath;
+        layout.bleedMm = l.bleedMm;
+        layout.cropMarks = l.cropMarks;
+        layout.elements
+          ..clear()
+          ..addAll(l.elements);
+        selected = null;
+      });
+      _snack('Template "${l.name}" imported');
+    } catch (err) {
+      _snack('Import failed: $err');
+    }
   }
 
   Widget _toolbar() {
@@ -573,34 +814,34 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
         ),
         PopupMenuButton<String>(
           tooltip: 'Presets',
-          onSelected: (v) => _applyPreset(switch (v) {
-            'single' => PhotoLayout.singlePhoto(),
-            'strip' => PhotoLayout.strip3(),
-            _ => PhotoLayout.sixMagnets(),
-          }),
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'magnets', child: Text('6 magnets 2x2 (one shot) on 4x6')),
-            PopupMenuItem(value: 'single', child: Text('Single photo 4x6')),
-            PopupMenuItem(value: 'strip', child: Text('Strip 2x6, 3 shots')),
+          onSelected: (id) {
+            final p = PhotoLayout.preset(id);
+            if (p != null) _applyPreset(p);
+          },
+          itemBuilder: (_) => [
+            for (final p in PhotoLayout.presets)
+              PopupMenuItem(value: p.id, child: ListTile(dense: true, title: Text(p.label), subtitle: Text(p.sub))),
           ],
           child: const Chip(avatar: Icon(Icons.auto_awesome, size: 18), label: Text('Presets')),
         ),
         ActionChip(avatar: const Icon(Icons.add_a_photo, size: 18), label: const Text('Photo box'), onPressed: () => _add(ElementType.photo)),
         ActionChip(avatar: const Icon(Icons.text_fields, size: 18), label: const Text('Text'), onPressed: () => _add(ElementType.text)),
         ActionChip(avatar: const Icon(Icons.image, size: 18), label: const Text('Logo'), onPressed: _addLogo),
+        ActionChip(avatar: const Icon(Icons.qr_code_2, size: 18), label: const Text('QR'), onPressed: () => _add(ElementType.qr)),
         ActionChip(avatar: const Icon(Icons.layers, size: 18), label: const Text('Template PNG'), onPressed: _importTemplate),
         if (layout.templatePath != null) ...[
           FilterChip(label: const Text('Show PNG'), selected: showTemplate, onSelected: (v) => setState(() => showTemplate = v)),
           ActionChip(label: const Text('Remove PNG'), onPressed: () => _act(() => layout.templatePath = null)),
         ],
-        ActionChip(
-          avatar: const Icon(Icons.format_color_fill, size: 18),
-          label: const Text('Background'),
-          onPressed: () => _act(() {
-            const cycle = [0xFFFFFFFF, 0xFF1F1F24, 0xFFF47B20, 0xFF000000];
-            layout.background = cycle[(cycle.indexOf(layout.background) + 1) % cycle.length];
-          }),
+        ActionChip(avatar: const Icon(Icons.format_color_fill, size: 18), label: const Text('Background'), onPressed: _background),
+        FilterChip(
+          label: Text(inches ? 'inch' : 'px'),
+          avatar: const Icon(Icons.straighten, size: 18),
+          selected: !inches,
+          onSelected: (_) => setState(() => inches = !inches),
         ),
+        ActionChip(avatar: const Icon(Icons.file_download, size: 18), label: const Text('Import'), onPressed: _importOctoTemplate),
+        ActionChip(avatar: const Icon(Icons.file_upload, size: 18), label: const Text('Export'), onPressed: _exportTemplate),
       ]),
     );
   }
@@ -615,7 +856,9 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('${layout.paper.name} (${layout.paper.w}" x ${layout.paper.h}")'),
+        title: Text(inches
+            ? '${layout.paper.name} (${layout.paper.w}" x ${layout.paper.h}")'
+            : '${layout.paper.name} (${(layout.paper.w * _dpi).round()} x ${(layout.paper.h * _dpi).round()} px)'),
         actions: [
           IconButton(tooltip: 'Undo', onPressed: _undo.isEmpty ? null : _doUndo, icon: const Icon(Icons.undo)),
           IconButton(tooltip: 'Redo', onPressed: _redo.isEmpty ? null : _doRedo, icon: const Icon(Icons.redo)),
@@ -659,4 +902,14 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
       }),
     );
   }
+}
+
+class _QrPreview extends CustomPainter {
+  final String data;
+  final Color dark;
+  _QrPreview(this.data, this.dark);
+  @override
+  void paint(Canvas canvas, Size size) => SheetCompositor.drawQr(canvas, data, Offset.zero & size, dark: dark);
+  @override
+  bool shouldRepaint(_QrPreview old) => old.data != data || old.dark != dark;
 }

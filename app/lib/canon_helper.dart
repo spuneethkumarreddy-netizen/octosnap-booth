@@ -30,6 +30,16 @@ class CanonHelper {
   DateTime _lastPoll = DateTime.fromMillisecondsSinceEpoch(0);
   Process? _proc;
   bool _launchTried = false;
+  // Build 11: watch-folder fallback (helper saveDir) + clear errors
+  String? _saveDir; // from /status saveDir
+  DateTime _watchSince = DateTime.now();
+  final Set<String> _seenFiles = {};
+  /// Last problem getting a photo from the camera, shown on screen by the booth (null = fine).
+  String? lastProblem;
+  /// Milliseconds the last photo took from shutter to app.
+  int? lastPhotoMs;
+  /// True while the helper reports a camera transfer / app capture in progress.
+  bool busy = false;
 
   /// Full path of OctoSnapCamera.exe next to the app (or in camera\), or null.
   String? helperExe() {
@@ -141,6 +151,15 @@ class CanonHelper {
     // photos taken before the booth opened are not guest shots
     _lastSeenCapture = (s['lastCapture'] as Map?)?['name'] as String?;
     _baselineSet = true;
+    _saveDir = s['saveDir'] as String?;
+    _watchSince = DateTime.now();
+    await _baselineFolder();
+    if (s['saveTo'] == 'camera') {
+      lastProblem = 'Camera helper is set to save photos on the SD card only (saveTo = camera). '
+          'Set "saveTo": "host" in octosnap-camera.json and restart the helper.';
+    } else {
+      lastProblem = null;
+    }
     return (s['model'] as String?) ?? 'Canon camera';
   }
 
@@ -175,54 +194,213 @@ class CanonHelper {
     return null;
   }
 
+  /// Reads a finished JPEG: from disk when the path is visible (same PC), else over HTTP; retries for ~6 s
+  /// because the helper writes the file atomically but the camera transfer can lag behind /status.
   Future<Uint8List> _readCapture(Map<String, dynamic> j) async {
     final path = j['path'] as String?;
-    if (path != null) {
-      final f = File(path);
-      for (var i = 0; i < 10; i++) {
-        if (await f.exists()) return f.readAsBytes();
-        await Future.delayed(const Duration(milliseconds: 100));
-      }
-    }
     final url = j['url'] as String?;
-    if (url == null) throw 'Camera photo not found';
-    final r = await _req('GET', url, timeout: const Duration(seconds: 10));
-    final b = await _bytes(r, const Duration(seconds: 10));
-    if (r.statusCode != 200) throw 'Photo download failed (${r.statusCode})';
-    return b;
+    Object? lastErr;
+    final until = DateTime.now().add(const Duration(seconds: 6));
+    while (true) {
+      if (path != null) {
+        try {
+          final b = await _stableFile(File(path));
+          if (b != null) {
+            _seenFiles.add(_fname(path));
+            return b;
+          }
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (url != null) {
+        try {
+          final r = await _req('GET', url, timeout: const Duration(seconds: 10));
+          final b = await _bytes(r, const Duration(seconds: 10));
+          if (r.statusCode == 200 && _isJpeg(b)) {
+            if (path != null) _seenFiles.add(_fname(path));
+            return b;
+          }
+          lastErr = 'HTTP ${r.statusCode}';
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (DateTime.now().isAfter(until)) break;
+      await Future.delayed(const Duration(milliseconds: 250));
+    }
+    throw 'Camera photo could not be read ($lastErr)';
   }
 
-  /// AF + shutter, waits for the JPEG.
+  static bool _isJpeg(Uint8List b) => b.length > 1000 && b[0] == 0xFF && b[1] == 0xD8;
+  static String _fname(String p) => p.split(RegExp(r'[\\/]')).last.toLowerCase();
+
+  /// File bytes once its size stopped changing (and it is a whole JPEG), else null.
+  Future<Uint8List?> _stableFile(File f) async {
+    if (!await f.exists()) return null;
+    final a = await f.length();
+    await Future.delayed(const Duration(milliseconds: 120));
+    if (!await f.exists() || await f.length() != a || a < 1000) return null;
+    final b = await f.readAsBytes();
+    if (!_isJpeg(b)) return null;
+    // a complete JPEG ends with FF D9 (some cameras pad, so only warn-free check of the last 64 bytes)
+    final tail = b.sublist(b.length - 64);
+    for (var i = tail.length - 2; i >= 0; i--) {
+      if (tail[i] == 0xFF && tail[i + 1] == 0xD9) return b;
+    }
+    return null;
+  }
+
+  /// Names of JPEGs already in the helper's save folder (not guest shots).
+  Future<void> _baselineFolder() async {
+    final d = _saveDir;
+    if (d == null) return;
+    try {
+      await for (final f in Directory(d).list()) {
+        if (f is File) _seenFiles.add(_fname(f.path));
+      }
+    } catch (_) {}
+  }
+
+  /// Watch-folder fallback: a NEW finished JPEG in the helper's save folder (camera button or a capture
+  /// whose /status update was missed). Newest first.
+  Future<File?> _newFolderJpeg({DateTime? since}) async {
+    final d = _saveDir;
+    if (d == null) return null;
+    File? best;
+    DateTime? bestAt;
+    try {
+      await for (final f in Directory(d).list()) {
+        if (f is! File) continue;
+        final n = _fname(f.path);
+        if (!(n.endsWith('.jpg') || n.endsWith('.jpeg')) || _seenFiles.contains(n)) continue;
+        final at = await f.lastModified();
+        if (at.isBefore(since ?? _watchSince)) {
+          _seenFiles.add(n);
+          continue;
+        }
+        if (bestAt == null || at.isAfter(bestAt)) {
+          best = f;
+          bestAt = at;
+        }
+      }
+    } catch (_) {}
+    return best;
+  }
+
+  /// AF + shutter, waits for the JPEG. If the helper does not answer with the photo, looks for it in
+  /// /status lastCapture and in the save folder before giving up with a clear message.
   Future<Uint8List> capture() async {
     final name = 'app-${DateTime.now().millisecondsSinceEpoch}';
-    final j = await _json('POST', '/capture',
-        body: {'autofocus': true, 'name': name}, timeout: const Duration(seconds: 30));
-    if (j['ok'] != true) throw '${j['error'] ?? 'Capture failed'}';
-    _lastSeenCapture = j['name'] as String? ?? '$name.jpg';
-    return _readCapture(j);
+    final started = DateTime.now().subtract(const Duration(seconds: 1));
+    final t0 = DateTime.now();
+    busy = true;
+    Object? err;
+    try {
+      final j = await _json('POST', '/capture',
+          body: {'autofocus': true, 'name': name}, timeout: const Duration(seconds: 30));
+      if (j['ok'] == true) {
+        _lastSeenCapture = j['name'] as String? ?? '$name.jpg';
+        final b = await _readCapture(j);
+        lastProblem = null;
+        lastPhotoMs = DateTime.now().difference(t0).inMilliseconds;
+        return b;
+      }
+      err = j['error'] ?? 'Capture failed';
+    } catch (e) {
+      err = e;
+    } finally {
+      busy = false;
+    }
+    // Fallback: the camera may have shot and sent the file even though /capture failed or timed out.
+    final until = DateTime.now().add(const Duration(seconds: 8));
+    while (DateTime.now().isBefore(until)) {
+      final s = await status(timeout: const Duration(seconds: 1));
+      final lc = s?['lastCapture'] as Map<String, dynamic>?;
+      final at = DateTime.tryParse(lc?['at'] as String? ?? '');
+      final ln = lc?['name'] as String?;
+      if (lc != null && ln != null && ln != _lastSeenCapture && at != null && at.isAfter(started)) {
+        _lastSeenCapture = ln;
+        try {
+          final b = await _readCapture(lc);
+          lastProblem = null;
+          lastPhotoMs = DateTime.now().difference(t0).inMilliseconds;
+          return b;
+        } catch (_) {}
+      }
+      final f = await _newFolderJpeg(since: started);
+      if (f != null) {
+        final b = await _stableFile(f);
+        if (b != null) {
+          _seenFiles.add(_fname(f.path));
+          lastProblem = null;
+          lastPhotoMs = DateTime.now().difference(t0).inMilliseconds;
+          return b;
+        }
+      }
+      await Future.delayed(const Duration(milliseconds: 400));
+    }
+    lastProblem = explain('$err');
+    throw lastProblem!;
+  }
+
+  /// Operator-friendly text for "camera shot but the photo did not arrive".
+  static String explain(String err) {
+    final e = err.toLowerCase();
+    if (e.contains('saveto') || e.contains('sd card')) return err;
+    if (e.contains('another program') || e.contains('busy')) return err;
+    return 'Photo did not reach the booth ($err).\n'
+        'Check on the R10: firmware 1.8.0 or newer, Image quality = JPEG (not RAW only), '
+        'Wi-Fi/Bluetooth OFF, Auto power off = Disable; close EOS Utility. '
+        'Helper log: %TEMP%\\octosnap-camera.log · status page http://127.0.0.1:$port';
   }
 
   /// Photo from the camera's own shutter button (helper names them cap-*.jpg), or null.
   Future<Uint8List?> pollExternal() async {
+    if (busy) return null; // our own capture is running
     if (DateTime.now().difference(_lastPoll).inMilliseconds < 350) return null;
     _lastPoll = DateTime.now();
     final s = await status(timeout: const Duration(seconds: 1));
+    _saveDir ??= s?['saveDir'] as String?;
     final lc = s?['lastCapture'] as Map<String, dynamic>?;
     final name = lc?['name'] as String?;
-    if (lc == null || name == null) return null;
-    if (!_baselineSet) {
-      _lastSeenCapture = name;
-      _baselineSet = true;
+    if (lc != null && name != null) {
+      if (!_baselineSet) {
+        _lastSeenCapture = name;
+        _baselineSet = true;
+        _watchSince = DateTime.now();
+        await _baselineFolder();
+        return null;
+      }
+      if (name != _lastSeenCapture) {
+        _lastSeenCapture = name;
+        if (name.startsWith('app-')) {
+          if (lc['path'] is String) _seenFiles.add(_fname(lc['path'] as String));
+          return null; // our own capture
+        }
+        try {
+          final b = await _readCapture(lc);
+          lastProblem = null;
+          return b;
+        } catch (e) {
+          lastProblem = explain('$e');
+          return null;
+        }
+      }
+    }
+    // Watch-folder fallback (status missed it, or an older helper)
+    final f = await _newFolderJpeg();
+    if (f == null) return null;
+    final n = _fname(f.path);
+    if (n.startsWith('app-')) {
+      _seenFiles.add(n);
       return null;
     }
-    if (name == _lastSeenCapture) return null;
-    _lastSeenCapture = name;
-    if (name.startsWith('app-')) return null; // our own capture
-    try {
-      return await _readCapture(lc);
-    } catch (_) {
-      return null;
-    }
+    final b = await _stableFile(f);
+    if (b == null) return null; // still being written, next poll
+    _seenFiles.add(n);
+    lastProblem = null;
+    return b;
   }
 
   /// Leaving the booth: stop live view (helper keeps running so the next start is instant).

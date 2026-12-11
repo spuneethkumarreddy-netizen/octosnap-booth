@@ -7,12 +7,15 @@ import 'canon_helper.dart';
 import 'kiosk.dart';
 import 'models.dart';
 import 'screens/events_screen.dart';
+import 'share_service.dart';
 import 'storage.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await EventStore.instance.load();
   await Kiosk.init();
+  // QR sharing: booth Wi-Fi web server + background cloud uploads (offline queue)
+  unawaited(ShareService.instance.start());
   // Windows: start the Canon EDSDK helper (OctoSnapCamera.exe next to the app) in the background.
   if (Platform.isWindows) unawaited(CanonHelper.instance.ensureRunning());
   runApp(const OctoSnapBoothApp());

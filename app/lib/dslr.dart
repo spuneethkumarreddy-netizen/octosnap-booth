@@ -37,6 +37,25 @@ class Dslr {
   static Future<Uint8List?> pollExternal() =>
       _win ? CanonHelper.instance.pollExternal() : _ch.invokeMethod<Uint8List>('pollExternal');
 
+  /// Last "photo did not arrive" problem (Windows helper), shown on screen. Null = fine.
+  static String? get lastProblem => _win ? CanonHelper.instance.lastProblem : null;
+
+  /// Short status for the header chip, e.g. "Canon EOS R10 · 82%". Null = no camera.
+  static Future<String?> chip() async {
+    try {
+      if (_win) {
+        final s = await CanonHelper.instance.status(timeout: const Duration(milliseconds: 800));
+        if (s == null || s['connected'] != true) return null;
+        final b = s['battery'];
+        return '${s['model'] ?? 'Canon'}${b != null ? ' · ${b == 'AC' ? 'AC' : '$b%'}' : ''}';
+      }
+      if (Platform.isAndroid) {
+        return (await _ch.invokeMethod<bool>('isConnected')) == true ? 'Canon (USB)' : null;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   static Future<bool> isConnected() async {
     if (_win) return CanonHelper.instance.isConnected();
     return (await _ch.invokeMethod<bool>('isConnected')) ?? false;

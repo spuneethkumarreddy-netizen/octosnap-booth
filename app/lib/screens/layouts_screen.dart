@@ -1,10 +1,14 @@
+import 'dart:io';
 import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
 
 import 'package:flutter/material.dart';
 
 import '../compositor.dart';
 import '../models.dart';
 import '../storage.dart';
+import '../template_archive.dart';
 import 'layout_editor_screen.dart';
 
 /// All templates of an event. With 2 or more, guests pick one after tapping Start.
@@ -42,40 +46,79 @@ class _LayoutsScreenState extends State<LayoutsScreen> {
   }
 
   Future<void> _add() async {
-    final preset = await showModalBottomSheet<PhotoLayout>(
+    final picked = await showModalBottomSheet<Object>(
       context: context,
+      isScrollControlled: true,
       builder: (c) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-              leading: const Icon(Icons.view_column, color: Color(0xFFF47B20)),
-              title: const Text('Magnets 2x (2.5x3.5 in) on 6x4'),
-              subtitle: const Text('1 shot = 2 magnets, crop marks + bleed'),
-              onTap: () => Navigator.pop(c, PhotoLayout.twoMagnets())),
-          ListTile(
-              leading: const Icon(Icons.grid_view),
-              title: const Text('6 magnets (2x2) on 4x6'),
-              onTap: () => Navigator.pop(c, PhotoLayout.sixMagnets())),
-          ListTile(
-              leading: const Icon(Icons.crop_portrait),
-              title: const Text('Single photo 4x6'),
-              onTap: () => Navigator.pop(c, PhotoLayout.singlePhoto())),
-          ListTile(
-              leading: const Icon(Icons.view_agenda),
-              title: const Text('Strip of 3 (2x6)'),
-              onTap: () => Navigator.pop(c, PhotoLayout.strip3())),
-          ListTile(
-              leading: const Icon(Icons.copy),
-              title: Text('Copy of "${e.layout.name}"'),
-              onTap: () => Navigator.pop(c, e.layout.copy())),
-        ]),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(c).size.height * 0.8),
+          child: ListView(shrinkWrap: true, children: [
+            const Padding(
+              padding: EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Text('PRESETS', style: TextStyle(color: Colors.white54, letterSpacing: 2, fontSize: 12)),
+            ),
+            for (final p in PhotoLayout.presets)
+              ListTile(
+                  leading: Icon(p.id.startsWith('magnets') ? Icons.view_column : Icons.dashboard, color: const Color(0xFFF47B20)),
+                  title: Text(p.label),
+                  subtitle: Text(p.sub),
+                  onTap: () => Navigator.pop(c, p.id)),
+            const Divider(),
+            ListTile(
+                leading: const Icon(Icons.crop_square),
+                title: const Text('Blank (same paper)'),
+                onTap: () => Navigator.pop(c, PhotoLayout(paper: e.layout.paper))),
+            ListTile(
+                leading: const Icon(Icons.copy),
+                title: Text('Copy of "${e.layout.name}"'),
+                onTap: () => Navigator.pop(c, e.layout.copy())),
+            ListTile(
+                leading: const Icon(Icons.file_download),
+                title: const Text('Import .octotemplate'),
+                subtitle: const Text('Template exported from another OctoSnap booth'),
+                onTap: () => Navigator.pop(c, 'import')),
+          ]),
+        ),
       ),
     );
-    if (preset == null) return;
-    final name = await _askName(preset.name == 'Template' ? 'Template ${e.layouts.length + 1}' : preset.name);
-    preset.name = (name == null || name.isEmpty) ? 'Template ${e.layouts.length + 1}' : name;
-    setState(() => e.layouts.add(preset));
+    PhotoLayout? preset;
+    if (picked is PhotoLayout) preset = picked;
+    if (picked == 'import') {
+      preset = await _importFile();
+    } else if (picked is String) {
+      preset = PhotoLayout.preset(picked);
+    }
+    final chosen = preset;
+    if (chosen == null) return;
+    final name = await _askName(chosen.name == 'Template' ? 'Template ${e.layouts.length + 1}' : chosen.name);
+    chosen.name = (name == null || name.isEmpty) ? 'Template ${e.layouts.length + 1}' : name;
+    setState(() => e.layouts.add(chosen));
     await EventStore.instance.save();
     await _edit(e.layouts.length - 1);
+  }
+
+  Future<PhotoLayout?> _importFile() async {
+    final r = await FilePicker.pickFiles(type: FileType.any);
+    final path = r.isEmpty ? null : r.first.path;
+    if (path == null) return null;
+    try {
+      return await TemplateArchive.import(await File(path).readAsBytes());
+    } catch (err) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Import failed: $err')));
+      return null;
+    }
+  }
+
+  Future<void> _export(PhotoLayout l) async {
+    final bytes = await TemplateArchive.export(l);
+    Uri? saved;
+    try {
+      saved = await FilePicker.saveFile(fileName: TemplateArchive.fileName(l), bytes: bytes, dialogTitle: 'Export template');
+    } catch (_) {}
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(saved != null ? 'Exported ${TemplateArchive.fileName(l)}' : 'Export cancelled')));
+    }
   }
 
   Future<void> _menu(int i, String action) async {
@@ -87,6 +130,9 @@ class _LayoutsScreenState extends State<LayoutsScreen> {
       case 'duplicate':
         final c = l.copy()..name = '${l.name} copy';
         setState(() => e.layouts.insert(i + 1, c));
+      case 'export':
+        await _export(l);
+        return;
       case 'pair':
         setState(() => l.pairMode = !l.pairMode);
       case 'delete':
@@ -155,6 +201,7 @@ class _LayoutsScreenState extends State<LayoutsScreen> {
                         itemBuilder: (_) => [
                           const PopupMenuItem(value: 'rename', child: Text('Rename')),
                           const PopupMenuItem(value: 'duplicate', child: Text('Duplicate')),
+                          const PopupMenuItem(value: 'export', child: Text('Export .octotemplate')),
                           PopupMenuItem(
                               value: 'pair',
                               child: Text(l.pairMode ? 'Pair mode: ON (tap to turn off)' : 'Pair mode: next 2 shots on one sheet')),

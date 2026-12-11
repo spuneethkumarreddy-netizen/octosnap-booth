@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import '../canon_helper.dart';
 import '../dslr.dart';
 import '../models.dart';
+import '../ui_common.dart';
 
 String cameraLabel(CameraDescription c) {
   final dir = switch (c.lensDirection) {
@@ -26,6 +27,47 @@ class CameraSettingsScreen extends StatefulWidget {
 
 class _CameraSettingsScreenState extends State<CameraSettingsScreen> {
   String? _dslrStatus;
+  Uint8List? _testImg;
+  String? _testInfo;
+  bool _testing = false;
+
+  /// Takes one real photo with the chosen source and shows it with how long it took.
+  Future<void> _testShot() async {
+    setState(() {
+      _testing = true;
+      _testInfo = 'Taking test shot…';
+      _testImg = null;
+    });
+    final sw = Stopwatch()..start();
+    try {
+      Uint8List bytes;
+      if (s.source == CameraSource.usbDslr && Dslr.supported) {
+        await Dslr.connect();
+        sw.reset();
+        try {
+          bytes = await Dslr.capture();
+        } finally {
+          sw.stop();
+          await Dslr.close();
+        }
+      } else {
+        final c = ctl;
+        if (c == null || !c.value.isInitialized) throw 'camera not ready';
+        bytes = await (await c.takePicture()).readAsBytes();
+      }
+      sw.stop();
+      if (!mounted) return;
+      setState(() {
+        _testImg = bytes;
+        _testInfo = '✓ Test shot OK · ${(sw.elapsedMilliseconds / 1000).toStringAsFixed(1)} s · ${(bytes.length / 1024).round()} KB';
+      });
+    } catch (e) {
+      final msg = e is PlatformException ? e.message : '$e';
+      if (mounted) setState(() => _testInfo = '✗ Test shot failed: $msg');
+    } finally {
+      if (mounted) setState(() => _testing = false);
+    }
+  }
 
   Future<void> _testDslr() async {
     if (!Dslr.supported) {
@@ -181,6 +223,25 @@ class _CameraSettingsScreenState extends State<CameraSettingsScreen> {
             },
           ),
         const SizedBox(height: 12),
+        sectionLabel('TEST SHOT'),
+        Row(children: [
+          FilledButton.icon(
+            onPressed: _testing ? null : _testShot,
+            icon: const Icon(Icons.camera),
+            label: Text(_testing ? 'Taking…' : 'Take test shot'),
+          ),
+          const SizedBox(width: 12),
+          if (_testInfo != null) Expanded(child: Text(_testInfo!, style: const TextStyle(fontSize: 13))),
+        ]),
+        if (_testImg != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Image.memory(_testImg!, height: 180, fit: BoxFit.contain),
+            ),
+          ),
+        const SizedBox(height: 12),
         AspectRatio(
           aspectRatio: 4 / 3,
           child: ClipRRect(
@@ -198,6 +259,34 @@ class _CameraSettingsScreenState extends State<CameraSettingsScreen> {
           title: const Text('Mirror printed photo'),
           value: s.mirrorPhoto,
           onChanged: (v) => setState(() => s.mirrorPhoto = v),
+        ),
+        SwitchListTile(
+          title: const Text('Live view on screen'),
+          subtitle: const Text('Show the camera picture during the countdown. Off = plain background (roaming with the camera away from the tablet).'),
+          value: s.showLiveView,
+          onChanged: (v) => setState(() => s.showLiveView = v),
+        ),
+        SwitchListTile(
+          title: const Text('White flash on capture'),
+          value: widget.event.capture.flashWhite,
+          onChanged: (v) => setState(() => widget.event.capture.flashWhite = v),
+        ),
+        ListTile(
+          title: const Text('Thumbnail strip'),
+          subtitle: const Text('Taken photos + numbered empty slots during a multi-shot session'),
+          trailing: DropdownButton<String>(
+            value: const ['bottom', 'top', 'left', 'right', 'hidden'].contains(widget.event.capture.thumbStrip)
+                ? widget.event.capture.thumbStrip
+                : 'bottom',
+            items: const [
+              DropdownMenuItem(value: 'bottom', child: Text('Bottom')),
+              DropdownMenuItem(value: 'top', child: Text('Top')),
+              DropdownMenuItem(value: 'left', child: Text('Left')),
+              DropdownMenuItem(value: 'right', child: Text('Right')),
+              DropdownMenuItem(value: 'hidden', child: Text('Hidden')),
+            ],
+            onChanged: (v) => setState(() => widget.event.capture.thumbStrip = v ?? 'bottom'),
+          ),
         ),
         ListTile(
           title: const Text('Rotate camera'),

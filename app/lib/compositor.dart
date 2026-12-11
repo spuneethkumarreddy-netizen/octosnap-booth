@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:barcode/barcode.dart';
 import 'package:flutter/material.dart';
 
 import 'models.dart';
@@ -26,15 +27,33 @@ class SheetCompositor {
     final d = event.date;
     return t
         .replaceAll('{event}', event.name)
+        .replaceAll('{venue}', event.venue)
         .replaceAll('{date}', '${d.day.toString().padLeft(2, '0')}-${d.month.toString().padLeft(2, '0')}-${d.year}');
   }
 
-  /// [shots] index 0 = photo number 1. Returns PNG bytes.
+  /// Draws a QR code for [data] into [dst] (white quiet zone, [dark] modules).
+  static void drawQr(Canvas canvas, String data, Rect dst, {Color dark = Colors.black}) {
+    final side = math.min(dst.width, dst.height);
+    final box = Rect.fromCenter(center: dst.center, width: side, height: side);
+    canvas.drawRect(box, Paint()..color = Colors.white);
+    final inner = box.deflate(side * 0.06);
+    final paint = Paint()..color = dark;
+    try {
+      for (final el in Barcode.qrCode().make(data.isEmpty ? ' ' : data, width: inner.width, height: inner.height)) {
+        if (el is BarcodeBar && el.black) {
+          canvas.drawRect(Rect.fromLTWH(inner.left + el.left, inner.top + el.top, el.width + 0.5, el.height + 0.5), paint);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// [shots] index 0 = photo number 1. [qrData] = this guest's photo link (for QR elements). Returns PNG bytes.
   static Future<Uint8List> compose({
     required BoothEvent event,
     required List<Uint8List> shots,
     double dpi = 300,
     PhotoLayout? layout,
+    String qrData = '',
   }) async {
     layout ??= event.layout;
     final wPx = (layout.paper.w * dpi).round();
@@ -43,6 +62,8 @@ class SheetCompositor {
     final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, wPx.toDouble(), hPx.toDouble()));
 
     canvas.drawRect(Rect.fromLTWH(0, 0, wPx.toDouble(), hPx.toDouble()), Paint()..color = Color(layout.background));
+    final bgImg = await _decodeFile(layout.backgroundImage);
+    if (bgImg != null) drawCover(canvas, bgImg, Rect.fromLTWH(0, 0, wPx.toDouble(), hPx.toDouble()), 0);
 
     final decoded = <ui.Image>[];
     for (final s in shots) {
@@ -65,6 +86,16 @@ class SheetCompositor {
           break;
         case ElementType.text:
           _drawText(canvas, fillText(e.text, event), rect, e, dpi);
+          break;
+        case ElementType.qr:
+          final data = e.text.trim().isEmpty || e.text.trim() == '{link}' ? qrData : fillText(e.text, event);
+          canvas.save();
+          canvas.translate(rect.center.dx, rect.center.dy);
+          canvas.rotate(e.rotation * math.pi / 180);
+          drawQr(canvas, data.isEmpty ? 'https://octosnap.net' : data,
+              Rect.fromCenter(center: Offset.zero, width: rect.width, height: rect.height),
+              dark: Color(e.color));
+          canvas.restore();
           break;
       }
     }
@@ -208,24 +239,111 @@ class SheetCompositor {
     canvas.restore();
   }
 
+  static TextAlign alignOf(String a) => a == 'left' ? TextAlign.left : (a == 'right' ? TextAlign.right : TextAlign.center);
+
+  /// Text style of a text element at [pxPerInch] (300 for print, screen scale in the editor).
+  static TextStyle textStyle(LayoutElement e, double pxPerInch) => TextStyle(
+        fontFamily: e.fontFamily,
+        fontSize: e.fontSize / 72 * pxPerInch,
+        color: Color(e.color),
+        fontWeight: e.bold ? FontWeight.w700 : FontWeight.w400,
+        shadows: e.shadow
+            ? [Shadow(color: Color(e.shadowColor), blurRadius: pxPerInch * 0.03, offset: Offset(pxPerInch * 0.012, pxPerInch * 0.012))]
+            : null,
+      );
+
   static void _drawText(Canvas canvas, String text, Rect dst, LayoutElement e, double dpi) {
-    final style = TextStyle(
-      fontFamily: 'Poppins',
-      fontSize: e.fontSize / 72 * dpi,
-      color: Color(e.color),
-      fontWeight: FontWeight.w600,
-    );
     final tp = TextPainter(
-      text: TextSpan(text: text, style: style),
-      textAlign: TextAlign.center,
+      text: TextSpan(text: text, style: textStyle(e, dpi)),
+      textAlign: alignOf(e.align),
       textDirection: TextDirection.ltr,
       maxLines: 3,
       ellipsis: '…',
-    )..layout(maxWidth: dst.width);
+    )..layout(minWidth: dst.width, maxWidth: dst.width);
     canvas.save();
     canvas.translate(dst.center.dx, dst.center.dy);
     canvas.rotate(e.rotation * math.pi / 180);
     tp.paint(canvas, Offset(-tp.width / 2, -tp.height / 2));
     canvas.restore();
+  }
+
+  /// One GIF frame: the shot cropped to [width] x [width/aspect], overlay PNG on top. Returns raw RGBA.
+  static Future<({Uint8List rgba, int w, int h})> gifFrame(Uint8List shot,
+      {required int width, required double aspect, ui.Image? overlay, bool mirror = false, int quarterTurns = 0}) async {
+    final w = width, h = (width / aspect).round();
+    final codec = await ui.instantiateImageCodec(shot, targetWidth: math.max(w, h) * 2);
+    final img = (await codec.getNextFrame()).image;
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    drawCover(c, img, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), 0, mirror: mirror, quarterTurns: quarterTurns);
+    if (overlay != null) {
+      c.drawImageRect(overlay, Rect.fromLTWH(0, 0, overlay.width.toDouble(), overlay.height.toDouble()),
+          Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint()..filterQuality = FilterQuality.high);
+    }
+    final out = await rec.endRecording().toImage(w, h);
+    final data = await out.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return (rgba: data!.buffer.asUint8List(), w: w, h: h);
+  }
+
+  static Future<ui.Image?> decodeFile(String? path) => _decodeFile(path);
+
+  /// PNG of raw RGBA pixels.
+  static Future<Uint8List> rgbaToPng(Uint8List rgba, int w, int h) async {
+    final buf = await ui.ImmutableBuffer.fromUint8List(rgba);
+    final desc = ui.ImageDescriptor.raw(buf, width: w, height: h, pixelFormat: ui.PixelFormat.rgba8888);
+    final codec = await desc.instantiateCodec();
+    final img = (await codec.getNextFrame()).image;
+    final data = await img.toByteData(format: ui.ImageByteFormat.png);
+    return data!.buffer.asUint8List();
+  }
+
+  /// Two 2x6 strips side by side on one 4x6 (portrait) with a cut line in the middle.
+  static Future<Uint8List> twoUp2x6(Uint8List stripPng, {double dpi = 300}) async {
+    final strip = await _decode(stripPng);
+    final w = (4 * dpi).round(), h = (6 * dpi).round();
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    c.drawRect(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint()..color = Colors.white);
+    final src = Rect.fromLTWH(0, 0, strip.width.toDouble(), strip.height.toDouble());
+    final p = Paint()..filterQuality = FilterQuality.high;
+    c.drawImageRect(strip, src, Rect.fromLTWH(0, 0, w / 2, h.toDouble()), p);
+    c.drawImageRect(strip, src, Rect.fromLTWH(w / 2, 0, w / 2, h.toDouble()), p);
+    final img = await rec.endRecording().toImage(w, h);
+    return (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+  }
+
+  /// Test page for print alignment: edge border 3 mm in, centre cross, mm rulers and every photo box
+  /// outline of [layout] (dashed = cutter line), so it can be measured on paper.
+  static Future<Uint8List> testPage(PhotoLayout layout, {double dpi = 300}) async {
+    final base = await _decode(await calibrationSheet(layout.paper, dpi: dpi));
+    final w = base.width.toDouble(), h = base.height.toDouble();
+    final rec = ui.PictureRecorder();
+    final c = Canvas(rec, Rect.fromLTWH(0, 0, w, h));
+    c.drawImage(base, Offset.zero, Paint());
+    final dash = Paint()
+      ..color = const Color(0xFF0F4C81)
+      ..strokeWidth = math.max(1, dpi / 150);
+    for (final e in layout.photoBoxes) {
+      final r = Rect.fromLTWH(e.x * dpi, e.y * dpi, e.w * dpi, e.h * dpi);
+      _dashRect(c, r, dash, dpi * 0.05);
+    }
+    if (layout.cropMarks) _drawCropMarks(c, layout, dpi);
+    final img = await rec.endRecording().toImage(base.width, base.height);
+    return (await img.toByteData(format: ui.ImageByteFormat.png))!.buffer.asUint8List();
+  }
+
+  static void _dashRect(Canvas c, Rect r, Paint p, double len) {
+    void line(Offset a, Offset b) {
+      final d = (b - a).distance;
+      final dir = (b - a) / d;
+      for (var t = 0.0; t < d; t += len * 2) {
+        c.drawLine(a + dir * t, a + dir * math.min(d, t + len), p);
+      }
+    }
+
+    line(r.topLeft, r.topRight);
+    line(r.topRight, r.bottomRight);
+    line(r.bottomRight, r.bottomLeft);
+    line(r.bottomLeft, r.topLeft);
   }
 }
