@@ -918,4 +918,4 @@ class AppSettings {
 
 const brandOrange = Color(0xFFF47B20);
 const brandCharcoal = Color(0xFF1F1F24);
-const appVersion = '1.0.0 (build 11)';
+const appVersion = '1.1.0 (build 12)';

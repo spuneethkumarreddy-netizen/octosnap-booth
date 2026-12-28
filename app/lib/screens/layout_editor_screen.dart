@@ -794,10 +794,10 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
 
   Widget _toolbar() {
     final isPreset = PaperSize.presets.any((p) => p.name == layout.paper.name && p.w == layout.paper.w && p.h == layout.paper.h);
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
+    // Build 12: wraps into rows so every button is visible on a laptop (no hidden horizontal scroll).
+    return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      child: Row(spacing: 8, children: [
+      child: Wrap(spacing: 8, runSpacing: 6, crossAxisAlignment: WrapCrossAlignment.center, children: [
         DropdownButton<String>(
           value: isPreset ? layout.paper.name : 'Custom',
           items: [
@@ -828,7 +828,7 @@ class _LayoutEditorScreenState extends State<LayoutEditorScreen> {
         ActionChip(avatar: const Icon(Icons.text_fields, size: 18), label: const Text('Text'), onPressed: () => _add(ElementType.text)),
         ActionChip(avatar: const Icon(Icons.image, size: 18), label: const Text('Logo'), onPressed: _addLogo),
         ActionChip(avatar: const Icon(Icons.qr_code_2, size: 18), label: const Text('QR'), onPressed: () => _add(ElementType.qr)),
-        ActionChip(avatar: const Icon(Icons.layers, size: 18), label: const Text('Template PNG'), onPressed: _importTemplate),
+        ActionChip(avatar: const Icon(Icons.layers, size: 18), label: const Text('Template PNG / JPG'), onPressed: _importTemplate),
         if (layout.templatePath != null) ...[
           FilterChip(label: const Text('Show PNG'), selected: showTemplate, onSelected: (v) => setState(() => showTemplate = v)),
           ActionChip(label: const Text('Remove PNG'), onPressed: () => _act(() => layout.templatePath = null)),

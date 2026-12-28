@@ -139,7 +139,9 @@ class _PrintSetupScreenState extends State<PrintSetupScreen> {
         ListTile(
           leading: const Icon(Icons.description, color: brandOrange),
           title: Text('Paper: ${paper.name} (${paper.w}" x ${paper.h}")'),
-          subtitle: const Text('Comes from the template. Epson L8050: 4x6 photo paper, borderless on.'),
+          subtitle: const Text('Comes from the template. Epson L8050: 4x6 photo paper, borderless on. '
+              'DNP / Mitsubishi / Citizen / HiTi dye-sub (Windows): install the printer driver, pick it below, '
+              'set the same paper (4x6 / 6x8, 2-inch cut for 2x6) in its Printing preferences.'),
         ),
         sectionLabel('PRINTING'),
         SwitchListTile(

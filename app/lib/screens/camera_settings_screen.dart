@@ -212,6 +212,18 @@ class _CameraSettingsScreenState extends State<CameraSettingsScreen> {
               ),
             ]),
           ),
+        if (s.source == CameraSource.builtIn)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () {
+                setState(() => error = null);
+                _load();
+              },
+              icon: const Icon(Icons.refresh, size: 18),
+              label: const Text('Refresh cameras (USB webcam connect chesaka)'),
+            ),
+          ),
         if (cameras.isNotEmpty)
           DropdownButtonFormField<String>(
             initialValue: cameras.any((x) => x.name == s.cameraName) ? s.cameraName : cameras.first.name,
